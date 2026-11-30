@@ -35,6 +35,11 @@ def main():
         boot = config.get("boot")
         if isinstance(boot, dict) and isinstance(boot.get("input"), str):
             boot["input"] = str((source.parent / boot["input"]).resolve(strict=True))
+        # And so are Python hook files; their imports still find the modules
+        # next to them.
+        if isinstance(config.get("hook_files"), list):
+            config["hook_files"] = [str((source.parent / f).resolve(strict=True))
+                                    for f in config["hook_files"]]
     except (OSError, ValueError, KeyError, TypeError) as error:
         parser.error(str(error))
     output.parent.mkdir(parents=True, exist_ok=True)

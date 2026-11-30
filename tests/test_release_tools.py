@@ -80,6 +80,22 @@ class ConfigTests(unittest.TestCase):
                              str((folder / "firmware.bin").resolve()))
             self.assertEqual(json.loads(source.read_text())["flash"][0]["file"], "firmware.bin")
 
+    def test_hook_files_are_relative_to_config(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            (folder / "firmware.bin").write_bytes(b"test")
+            (folder / "hooks.py").write_text("")
+            source, output = folder / "config.json", folder / "generated/config.json"
+            source.write_text(json.dumps({"flash": [{"file": "firmware.bin"}],
+                                          "hook_files": ["hooks.py"]}))
+            result = subprocess.run(
+                [sys.executable, str(ROOT / "utils/prepare_config.py"), str(source), str(output)],
+                cwd="/", capture_output=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(output.read_text())["hook_files"],
+                             [str((folder / "hooks.py").resolve())])
+
     def test_missing_firmware_does_not_write_output(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)

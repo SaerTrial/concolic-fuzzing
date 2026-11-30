@@ -10,7 +10,7 @@ pins them as git submodules:
 | --- | --- | --- |
 | [triforce-qemu](https://github.com/SaerTrial/triforce-qemu) | `triforce-qemu/` | The fuzzer: QEMU with the `rehost-fuzzing` machine, driven by AFL++. |
 | [concolic-executor](https://github.com/SaerTrial/concolic-executor) | `concolic-executor/` | The concolic executor: full-system SymQEMU with the `concolic-execution` machine. |
-| [firmware-hooks](https://github.com/SaerTrial/firmware-hooks) | `triforce-qemu/hooks/` and `concolic-executor/hooks/` | Firmware hooks shared by both engines. Each engine builds them into `firmware-hooks.so` and loads it at startup. See [Firmware hooks](docs/hook-api.md). |
+| [firmware-hooks](https://github.com/SaerTrial/firmware-hooks) | `triforce-qemu/hooks/` and `concolic-executor/hooks/` | Firmware hooks shared by both engines. Each engine builds them into `firmware-hooks.so` and loads it at startup, and runs hooks written in Python through `firmware-hooks-python.so`. See [Firmware hooks](docs/hook-api.md). |
 
 `firmware-hooks` is a submodule of each engine, not of this repository. Both
 engines must pin the same hooks commit. `build_fuzzer_and_concolic_executor.sh`
@@ -23,7 +23,7 @@ sudo apt install git libglib2.0-dev libgcrypt20-dev     \
  zlib1g-dev autoconf                                    \
  automake libtool bison flex libpixman-1-dev            \
  python3-venv meson cmake python3-pip                   \
- llvm wget curl
+ python3-dev llvm wget curl
 ```
 
 Install Rust cargo
