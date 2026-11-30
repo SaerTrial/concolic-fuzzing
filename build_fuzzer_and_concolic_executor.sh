@@ -18,6 +18,11 @@ for tool in git make ninja cmake python3 cargo pkg-config cc c++; do
         exit 1
     }
 done
+# Python hooks (docs/hook-api.md) embed Python in both engines.
+pkg-config --exists python3-embed || {
+    echo "Error: Python's headers are required for Python hooks; install python3-dev (see README.md)." >&2
+    exit 1
+}
 
 # Keep the emulators at the revisions recorded by the superproject.
 git submodule update --init triforce-qemu concolic-executor
@@ -69,6 +74,8 @@ for emulator in triforce-qemu concolic-executor; do
             --target-list=arm-softmmu
         ninja -j "${JOBS:-4}"
         test -x qemu-system-arm
+        test -f hooks/firmware-hooks.so         # the hooks; the engine loads them at startup
+        test -f hooks/firmware-hooks-python.so  # runs the .py files in "hook_files"
     )
 done
 

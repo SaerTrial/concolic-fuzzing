@@ -285,7 +285,7 @@ A patch entry says *where* to intercept and *which hook* to run there:
 | --- | --- |
 | `addr` | Function entry address. The hook runs when a translation block starts here. |
 | `symbol` | Instead of `addr`: a name looked up in the `symbols` list. |
-| `hook` | Name of a hook compiled into both engines. `name` is accepted as an older spelling. |
+| `hook` | Name of a hook: one compiled into both engines, or a Python hook from `hook_files`. `name` is accepted as an older spelling. |
 | `ret` | Optional. Return value set after the hook runs, for callers that check it. |
 
 ```json
@@ -333,9 +333,20 @@ qemu-system-arm: patch[1]: unknown hook "printf"; registered hooks: HAL_Delay, s
 qemu-system-arm: patch[2]: symbol "HAL_UART_Recieve" is not in the symbol list
 ```
 
-To write a new hook, see [Firmware hooks](hook-api.md). Hooks live in the shared
-`hooks` submodule, so one hook serves both engines. The JSON only chooses a
-compiled hook; it cannot contain code. Prefer function-entry addresses, where
+To write a new hook, see [Firmware hooks](hook-api.md). C hooks live in the
+shared `hooks` submodule, so one hook serves both engines. Python hooks live in
+`.py` files that `hook_files` lists, next to the configuration (or as absolute
+paths). Both engines import them at startup, and nothing is rebuilt:
+
+```json
+{
+  "hook_files": ["hooks.py"],
+  "patch": [{"symbol": "HAL_UART_Receive", "hook": "hal_uart_receive"}]
+}
+```
+
+Both examples have an `aflConfigurationPython.json` with their hooks written in
+Python. The JSON itself holds no code. Prefer function-entry addresses, where
 LR holds the return address.
 
 ### Add stop points to speed up a fuzzing campaign

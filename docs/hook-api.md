@@ -1,11 +1,13 @@
 # Firmware hooks
 
-A hook is a small C function that runs *instead of* a firmware function. Use
-one when the real function needs hardware the emulator does not have, or when
-it is the place where input should enter the firmware.
+A hook is a small function, written in C or in Python, that runs *instead of*
+a firmware function. Use one when the real function needs hardware the
+emulator does not have, or when it is the place where input should enter the
+firmware.
 
 You write a hook once. The fuzzer (triforce-qemu) and the concolic executor
-(concolic-executor) both run that same code.
+(concolic-executor) both run that same code. A Python hook needs no build: list
+its file in the configuration and run either engine (section 4).
 
 ## 1. A story: waiting for a key
 
@@ -150,7 +152,7 @@ generated reached the `'s'` branch. `symbolize_at_pc` has been removed. If your
 configuration file still has a `symbolize_at_pc` entry, both engines print an
 error and exit before running the firmware.
 
-## 3. Writing a hook
+## 3. Writing a hook in C
 
 ```c
 FIRMWARE_HOOK(get_packet)          /* int get_packet(uint8_t *buf): always 16 bytes */
@@ -163,6 +165,14 @@ FIRMWARE_HOOK(get_packet)          /* int get_packet(uint8_t *buf): always 16 by
 `FIRMWARE_HOOK(name)` defines the hook and registers it under `name`, the
 name your configuration uses. There is no table to edit. Add the hook to
 `hooks/hooks.c` in the shared `hooks` submodule.
+
+Each engine builds `hooks.c` into a library, `firmware-hooks.so`, and loads it
+when it starts. So to try a hook in one engine, rebuild only that library; the
+engine binary stays as it is:
+
+```sh
+ninja -C triforce-qemu/build hooks/firmware-hooks.so
+```
 
 | Call | What it does |
 | --- | --- |
@@ -181,7 +191,7 @@ A few rules keep the two engines in step:
 - **Change guest state only through these calls.** They also drop old symbolic
   values. For example, after `hook_set_ret`, r0 is a plain number.
 - **Write one version.** There is no `#ifdef` for the engine; the engine
-  differences live below the API (section 5).
+  differences live below the API (section 6).
 - **Don't return to the caller yourself.** After your hook, the runtime applies
   `ret` (if the patch entry has one) and jumps back to the caller (PC := LR).
 
@@ -194,7 +204,155 @@ input is taken:
 qemu-system-arm: hook: guest 0x1f6 is not writable RAM
 ```
 
-## 4. Pointing the configuration at a hook
+## 4. Writing a hook in Python
+
+Write Python hooks in a `.py` file next to the firmware configuration, and
+list the file in `hook_files`. Nothing is built:
+
+```python
+# fw-example/stm32h7s78-dk/hooks.py
+from fwhooks import hook
+
+@hook                                   # registered as "hal_uart_receive"
+def hal_uart_receive(cpu):              # HAL_UART_Receive(huart, buf, size, timeout)
+    cpu.input_to_guest(cpu.arg(1), cpu.arg(2) & 0xffff)
+    cpu.set_ret(0)                      # HAL_OK
+```
+
+```json
+"hook_files": ["hooks.py"],
+"patch": [{"symbol": "HAL_UART_Receive", "hook": "hal_uart_receive"}]
+```
+
+Then run either engine with the usual command. A `patch` entry uses a Python
+hook exactly as it uses a C hook.
+
+Both examples have their C hooks rewritten in Python, in
+`aflConfigurationPython.json` next to `aflConfiguration.json`. The hooks that
+suit any STM32 HAL firmware (`hal_delay`, `skip` and `debug_printf`) are in
+`fw-example/common/stm32_hal.py`, which both configurations list. The
+STM32H7S78-DK adds its own `hooks.py`, above. Both engines give the same runs
+with a Python configuration as with its C one: the same tape, output and
+solved inputs. `tests/check_python_hooks.py` checks that.
+
+`@hook` registers a function under its own name; `@hook("name")` picks another.
+Each name may be used once, by a C hook or by a Python hook.
+
+A hook gets `cpu`, the firmware's CPU while the hook runs. Its calls are the C
+calls of section 3, and they work the same way in both engines:
+
+| Python | C | What it does |
+| --- | --- | --- |
+| `cpu.arg(n)` | `hook_arg` | The n-th argument of the hooked function (0 is the first). |
+| `cpu.set_ret(v)` | `hook_set_ret` | Its return value. |
+| `cpu.input_to_guest(addr, n)` | `hook_input_to_guest` | Take the next `n` bytes of the tape and put them at `addr`. |
+| `cpu.mem_read(addr, n)` | `hook_read_mem` | `n` bytes of guest memory, as `bytes`. |
+| `cpu.mem_write(addr, data)` | `hook_write_mem` | Write fixed bytes into guest memory. |
+| `cpu.reg_read("r0")` | `hook_read_reg` | A register by name: `r0` to `r12`, `sp`, `lr`, `pc`. |
+| `cpu.reg_write("r0", v)` | `hook_write_reg` | Write a register. |
+| `fwhooks.log(text)` | `hook_log` | Write to the engine's log. Add the `"\n"` yourself. |
+
+Values are Python integers. `cpu.set_ret(-1)` gives the firmware `0xffffffff`.
+
+The rules of section 3 hold. Three more:
+
+- **Return nothing.** Set the firmware's return value with `cpu.set_ret()`. A
+  hook that returns a value is an error, so `return 0` is never mistaken for it.
+- **Use `cpu` only inside a hook, on the hook's own thread.** Anywhere else, a
+  call on `cpu` raises `RuntimeError`.
+- **Register hooks when the file is imported.** The engine checks the `patch`
+  entries right after the import, so `@hook` raises `RuntimeError` later on,
+  for example inside a hook.
+
+### Imports
+
+A hook file is an ordinary Python module. Each file in `hook_files` is imported
+with its own folder first on `sys.path`, so it imports the modules next to it,
+as `stm32_hal.py` imports `guest.py`. Modules on `PYTHONPATH` and installed
+packages import as usual. To share hooks between firmware, list more files, as
+the two examples share `"../common/stm32_hal.py"`. Their file names must
+differ, because each becomes a module of that name. Imported modules are
+shared too: once one file has imported `guest`, every file that imports
+`guest` gets that module, even from another folder.
+
+Every import happens once, when the engine starts, and in the fuzzer before
+the fork server. So no fuzzing run imports anything.
+
+Module variables keep their values from one hook call to the next, as in any
+Python program. In the concolic executor a run is one process, so they last
+for the run. In the fuzzer each run is a fork of the engine, so every run
+starts from the values they had when the fork server started: after the
+import, and after the boot section if the configuration has one. Nothing that
+one run changes reaches the next.
+
+### Errors
+
+A broken hook file stops both engines at startup, with Python's own message:
+
+```text
+  File "/home/me/concolic-fuzzing/fw-example/stm32h7s78-dk/hooks.py", line 18
+    def hal_uart_receive(cpu)
+                             ^
+SyntaxError: expected ':'
+qemu-system-arm: hook_files[0]: cannot load ./fw-example/stm32h7s78-dk/hooks.py (the reason is above)
+```
+
+An exception in a hook prints its traceback and aborts the run, so a broken
+hook shows up at once. The fuzzer keeps the input that triggered it as a
+crash:
+
+```text
+Traceback (most recent call last):
+  File "/home/me/concolic-fuzzing/fw-example/stm32h7s78-dk/hooks.py", line 23, in hal_uart_receive
+    cpu.input_to_guest(cpu.arg(1), cpu.args(2) & 0xffff)
+                                   ^^^^^^^^
+AttributeError: 'fwhooks.Cpu' object has no attribute 'args'. Did you mean: 'arg'?
+hooks: the Python hook hal_uart_receive failed
+```
+
+`sys.exit()` in a hook is such an error too: it cannot end a run. The
+traceback shows where the hook called it.
+
+A call on memory that the guest cannot use raises `ValueError`, naming the
+first bad address: `cpu.mem_read()` where nothing is mapped,
+`cpu.mem_write()` or `cpu.input_to_guest()` outside writable RAM (before any
+input is taken), and `cpu.arg(n)` of an argument on the stack when `sp` points
+nowhere. The firmware goes on as if the call had not been made, so a hook may
+catch the error, for example to print a bad pointer as such. Uncaught, it
+aborts the run as any exception does:
+
+```text
+ValueError: guest 0x90000000 cannot be read
+```
+
+A C hook behaves differently here: such a read makes the firmware take a bus
+fault, and such a write aborts the run (section 3).
+
+### Speed
+
+The engine enters Python only at patched addresses. Every other block runs as
+it does without Python. Measured with the STM32 example, a Python hook costs
+about 1 µs per call more than the same hook in C, plus whatever the hook itself
+does. Python starts once, in about 20 ms. In the fuzzer that happens before the
+fork server, so fuzzing runs do not pay it. The concolic executor pays it once
+for each input.
+
+In the fuzzer, each run is a fork of the engine, and Linux copies a memory
+page the first time the run writes to it. The first call of each Python hook in
+a run writes to many of Python's objects, so it costs 20 to 165 µs. Later calls
+in the same run are back to about 1 µs. In 30 seconds of AFL++ on the STM32
+example, the fuzzer ran 375 inputs per second with the Python hooks and 456
+with the C hooks.
+
+Python hooks need Python's headers when the engine is built (on Debian and
+Ubuntu: `python3-dev`). An engine built without them runs C hooks only, and a
+configuration with `hook_files` stops it at startup:
+
+```text
+qemu-system-arm: hook_files[0]: this engine was built without Python hooks; install python3-dev, then build the engine again
+```
+
+## 5. Pointing the configuration at a hook
 
 A patch entry says where to intercept and which hook to run:
 
@@ -210,7 +368,8 @@ A patch entry says where to intercept and which hook to run:
 ```
 
 - `addr` or `symbol` (one of the two): where the function starts.
-- `hook`: the hook name. The older spelling `name` still works.
+- `hook`: the hook name, of a C hook or of a Python hook from `hook_files`. The
+  older spelling `name` still works.
 - `ret`: optional; the value callers see. With `stub`, it skips a function and
   returns that value. The third entry above silences `uart_printf`.
 
@@ -240,27 +399,60 @@ A name listed twice with different addresses is only an error when a patch
 uses it. [Writing a firmware configuration](firmware-configuration.md) has the
 full field reference.
 
-## 5. Under the hood
+## 6. Under the hood
 
 The code is split so that only five small calls differ between the engines:
 
 | Layer | File | Written | Job |
 | --- | --- | --- | --- |
-| Hooks | `hooks/hooks.c` | once | What the firmware function should do. |
+| Hooks | `hooks/hooks.c`, or a `.py` file | once | What the firmware function should do. |
 | API | `hooks/hook_api.h` | once | The calls in section 3. |
-| Core | `hooks/core.c` | once | Configuration, dispatch, copies into guest memory, the tape log. |
+| Library | `hooks/hook_library.h` | once | The table of engine calls that `core.c` hands the hook library. |
+| Python | `hooks/hook_python.c` | once | `firmware-hooks-python.so`: runs Python hooks, through the same table. |
+| Core | `hooks/core.c` | once | Loading the hook libraries, configuration, dispatch, copies into guest memory, the tape log. |
 | ABI | `hooks/arm/abi.c` | once per architecture | Where registers, arguments, return value and return address live. |
 | Port | `hw/<engine>/hook_port.c` | once per engine | Input tape and symbolic bookkeeping, with no architecture code. |
 
 Everything in `hooks/` is one repository, checked out as the `hooks` submodule
-of both QEMU forks. Here is the path of one `uart_recv` call:
+of both QEMU forks. Each engine compiles `core.c` and `arm/abi.c` into its
+binary. It builds `hooks.c` into `firmware-hooks.so` in the `hooks/` folder of
+its build directory, and `core.c` loads that library when the machine reads its
+configuration, before any `patch` entry is checked. After `ninja install`, the
+library is in QEMU's module directory instead.
+
+`hook_api.h` includes no QEMU header. Its calls go through a table of engine
+functions, `HookLibraryApi`, which `core.c` hands the library when it loads
+it. The table starts with a version and its size, so an engine stops at
+startup on a library built for a different table.
+
+Python hooks go through a second library, `firmware-hooks-python.so`, which
+each engine builds from `hook_python.c` when it finds Python's headers. `core.c`
+loads it the first time a configuration lists a `.py` file, and hands it each
+file. The library starts an embedded Python, imports the file, and registers
+each `@hook` as one C function together with the Python function. When the
+firmware reaches a patched address, `hook_dispatch` calls that C function. It
+takes Python's lock on the CPU thread, calls the Python function with `cpu`,
+and lets the lock go. The calls on `cpu` go through the same table as a C
+hook's calls, so nothing below the table can tell a Python hook from a C hook.
+When the fuzzer's fork server forks, the library has Python prepare for the
+fork, so that every fuzzing run starts with a sound interpreter.
+
+A guest fault needs care. When a firmware load faults, for example where
+nothing is mapped, QEMU leaves the load by a longjmp back to its CPU loop.
+From inside a Python hook, that jump would skip the rest of the hook and leave
+Python's lock held, so the next Python hook would wait forever. The library
+therefore makes each read through `catch_fault` in `core.c`, which stops the
+jump, puts the CPU back as it was and returns an error, and the library raises
+`ValueError`. It checks writes with `ram_len` before making them.
+
+Here is the path of one `uart_recv` call:
 
 ```text
 firmware: bl HAL_UART_Receive -> a new translation block starts at 0x08004d50
   translate.c   arm_helper_func(cpu, pc)            both engines; pc is passed in
   core.c        hook_dispatch: 0x08004d50 -> uart_recv
-  hooks.c         uart_recv(cs)
-  abi.c             hook_arg(cs, 1) = r1, hook_arg(cs, 2) = r2
+  hooks.c         uart_recv(cs)                     in firmware-hooks.so
+  abi.c             hook_arg(cs, 1) = r1, hook_arg(cs, 2) = r2   through the table
   core.c            hook_input_to_guest(cs, buf, 1)
   port                hook_port_take_input: offset = cursor; getFuzz(...)
   core.c              log "input[1664]  hook uart_recv -> 0x2000ffe3" (with -d)
@@ -305,11 +497,19 @@ entered. `regs[15]` is only up to date when blocks are not chained. Both
 engines turn chaining off today, so this does not change behaviour now. It
 keeps hooks working if chaining is ever turned on.
 
-## 6. Changing a hook
+## 7. Changing a hook
+
+A Python hook lives next to its configuration, in this repository. Edit the
+file and run again; nothing is built.
+
+A C hook goes through both engines:
 
 1. Edit `hooks.c` in the `firmware-hooks` repository; commit and push.
 2. Point the `hooks` submodule of **both** QEMU forks at that commit.
 3. Record both QEMU commits here, in `concolic-fuzzing`.
+
+While you work on a hook, edit `hooks/hooks.c` inside one engine's checkout and
+rebuild only `firmware-hooks.so`, as in section 3.
 
 `build_fuzzer_and_concolic_executor.sh` refuses to build if the two forks pin
 different hook commits.
@@ -319,7 +519,7 @@ the traces, as `tests/check_coverage_export.py` does, and their tapes (section 2
 Also replay a concolic test case in the fuzzer, and check that it reaches the
 branch it was solved for.
 
-## 7. Limits
+## 8. Limits
 
 - Input goes into guest memory, not straight into a register. A hook that must
   return an input value can put it in memory, or the firmware can read it there.
@@ -328,3 +528,5 @@ branch it was solved for.
 - When the tape runs out inside a hook, the run ends, exactly as for an MMIO read.
 - Hooks run at translation-block starts. Patch function entries, where `lr`
   holds the return address.
+- Python hooks replace functions, as C hooks do. Hooks on any basic block and
+  on memory accesses, in the style of Unicorn's `hook_add`, are not there yet.
