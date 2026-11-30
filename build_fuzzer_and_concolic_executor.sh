@@ -69,6 +69,7 @@ for emulator in triforce-qemu concolic-executor; do
             --target-list=arm-softmmu
         ninja -j "${JOBS:-4}"
         test -x qemu-system-arm
+        test -f hooks/firmware-hooks.so     # the hooks; the engine loads them at startup
     )
 done
 

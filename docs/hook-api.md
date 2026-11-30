@@ -164,6 +164,14 @@ FIRMWARE_HOOK(get_packet)          /* int get_packet(uint8_t *buf): always 16 by
 name your configuration uses. There is no table to edit. Add the hook to
 `hooks/hooks.c` in the shared `hooks` submodule.
 
+Each engine builds `hooks.c` into a library, `firmware-hooks.so`, and loads it
+when it starts. So to try a hook in one engine, rebuild only that library; the
+engine binary stays as it is:
+
+```sh
+ninja -C triforce-qemu/build hooks/firmware-hooks.so
+```
+
 | Call | What it does |
 | --- | --- |
 | `hook_arg(cs, n)` | The n-th argument of the hooked function (0 is the first). |
@@ -248,19 +256,31 @@ The code is split so that only five small calls differ between the engines:
 | --- | --- | --- | --- |
 | Hooks | `hooks/hooks.c` | once | What the firmware function should do. |
 | API | `hooks/hook_api.h` | once | The calls in section 3. |
-| Core | `hooks/core.c` | once | Configuration, dispatch, copies into guest memory, the tape log. |
+| Library | `hooks/hook_library.h` | once | The table of engine calls that `core.c` hands the hook library. |
+| Core | `hooks/core.c` | once | Loading the hook library, configuration, dispatch, copies into guest memory, the tape log. |
 | ABI | `hooks/arm/abi.c` | once per architecture | Where registers, arguments, return value and return address live. |
 | Port | `hw/<engine>/hook_port.c` | once per engine | Input tape and symbolic bookkeeping, with no architecture code. |
 
 Everything in `hooks/` is one repository, checked out as the `hooks` submodule
-of both QEMU forks. Here is the path of one `uart_recv` call:
+of both QEMU forks. Each engine compiles `core.c` and `arm/abi.c` into its
+binary. It builds `hooks.c` into `firmware-hooks.so` in the `hooks/` folder of
+its build directory, and `core.c` loads that library when the machine reads its
+configuration, before any `patch` entry is checked. After `ninja install`, the
+library is in QEMU's module directory instead.
+
+`hook_api.h` includes no QEMU header. Its calls go through a table of engine
+functions, `HookLibraryApi`, which `core.c` hands the library when it loads
+it. The table starts with a version and its size, so an engine stops at
+startup on a library built for a different table.
+
+Here is the path of one `uart_recv` call:
 
 ```text
 firmware: bl HAL_UART_Receive -> a new translation block starts at 0x08004d50
   translate.c   arm_helper_func(cpu, pc)            both engines; pc is passed in
   core.c        hook_dispatch: 0x08004d50 -> uart_recv
-  hooks.c         uart_recv(cs)
-  abi.c             hook_arg(cs, 1) = r1, hook_arg(cs, 2) = r2
+  hooks.c         uart_recv(cs)                     in firmware-hooks.so
+  abi.c             hook_arg(cs, 1) = r1, hook_arg(cs, 2) = r2   through the table
   core.c            hook_input_to_guest(cs, buf, 1)
   port                hook_port_take_input: offset = cursor; getFuzz(...)
   core.c              log "input[1664]  hook uart_recv -> 0x2000ffe3" (with -d)
@@ -310,6 +330,9 @@ keeps hooks working if chaining is ever turned on.
 1. Edit `hooks.c` in the `firmware-hooks` repository; commit and push.
 2. Point the `hooks` submodule of **both** QEMU forks at that commit.
 3. Record both QEMU commits here, in `concolic-fuzzing`.
+
+While you work on a hook, edit `hooks/hooks.c` inside one engine's checkout and
+rebuild only `firmware-hooks.so`, as in section 3.
 
 `build_fuzzer_and_concolic_executor.sh` refuses to build if the two forks pin
 different hook commits.
